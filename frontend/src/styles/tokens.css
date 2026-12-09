@@ -1,0 +1,43 @@
+:root {
+  --tv-bg-canvas: #080d1a;
+  --tv-bg-sidebar: #0b1224;
+  --tv-bg-surface: #0f172a;
+  --tv-bg-elevated: #162038;
+  --tv-bg-hover: #1b2845;
+
+  --tv-border-subtle: #1e293b;
+  --tv-border-strong: #334155;
+
+  --tv-text-primary: #f1f5f9;
+  --tv-text-secondary: #cbd5e1;
+  --tv-text-muted: #94a3b8;
+
+  --tv-indigo-500: #6366f1;
+  --tv-indigo-400: #818cf8;
+  --tv-indigo-600: #4f46e5;
+  --tv-violet-500: #8b5cf6;
+  --tv-violet-400: #a78bfa;
+
+  --tv-success-fg: #34d399;
+  --tv-success-bg: rgba(16, 185, 129, 0.14);
+  --tv-success-border: rgba(52, 211, 153, 0.35);
+
+  --tv-warn-fg: #fbbf24;
+  --tv-warn-bg: rgba(245, 158, 11, 0.14);
+  --tv-warn-border: rgba(251, 191, 36, 0.35);
+
+  --tv-danger-fg: #f87171;
+  --tv-danger-bg: rgba(239, 68, 68, 0.14);
+  --tv-danger-border: rgba(248, 113, 113, 0.35);
+
+  --tv-info-fg: #93c5fd;
+  --tv-info-bg: rgba(59, 130, 246, 0.14);
+  --tv-info-border: rgba(147, 197, 253, 0.35);
+
+  --tv-radius-sm: 6px;
+  --tv-radius-md: 10px;
+  --tv-radius-lg: 14px;
+  --tv-shadow-card: 0 8px 24px rgba(2, 6, 23, 0.45);
+  --tv-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --tv-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}

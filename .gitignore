@@ -1,0 +1,73 @@
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+secrets/
+credentials/
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+.npm/
+.yarn/
+
+# Build & bundle outputs
+dist/
+dist-ssr/
+build/
+.vite/
+*.tsbuildinfo
+
+# Logs, caches & test coverage
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.eslintcache
+coverage/
+.nyc_output/
+
+# Private uploaded documents & runtime storage (never commit user files)
+backend/storage/private/**
+!backend/storage/private/
+!backend/storage/private/.gitkeep
+storage/private/**
+!storage/private/
+!storage/private/.gitkeep
+uploads/
+tmp/
+*.tmp
+
+# Screenshots & local test/integration artifacts (exclude internal harnesses)
+screenshots/
+test-results/
+playwright-report/
+backend/tests/live/phase8LivePg19.live.js
+backend/tests/live/phase9Integration.live.js
+PROMPTS.md
+
+# PostgreSQL dumps & local database artifacts
+*.dump
+*.sql.bak
+*.sqlite
+*.db
+pgdata/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+.idea/
+.vscode/
