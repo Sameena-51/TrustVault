@@ -85,10 +85,11 @@ TrustVault/
 │   │   ├── server.js             # Config bootstrap & graceful shutdown
 │   │   ├── config/env.js         # Fail-closed environment validation
 │   │   ├── db/
-│   │   │   ├── pool.js           # Parameterized query & transaction helpers
-│   │   │   ├── security_roles.sql# DBA-only least-privilege role & function ownership hardening
-│   │   │   ├── migrations/       # Forward SQL migrations (001–004)
-│   │   │   └── rollbacks/        # Dev-only rollback scripts (004–001)
+│   │   │   ├── pool.js                  # Parameterized query & transaction helpers
+│   │   │   ├── security_roles.sql       # Self-hosted DBA-only least-privilege role & function ownership hardening
+│   │   │   ├── security_roles_managed.sql # Managed non-superuser PostgreSQL (e.g., Neon Free) runtime hardening
+│   │   │   ├── migrations/              # Forward SQL migrations (001–004)
+│   │   │   └── rollbacks/               # Dev-only rollback scripts (004–001)
 │   │   ├── middleware/           # requireAuth, csrfProtection, rateLimiter, security, errorHandler, requestLogger
 │   │   ├── repositories/         # Parameterized PostgreSQL data access (auth, document, permission, audit)
 │   │   ├── routes/               # auth, documents, permissions, audit, health routes
@@ -98,6 +99,7 @@ TrustVault/
 └── frontend/
     ├── .env.example
     ├── index.html
+    ├── vercel.json               # SPA client-routing fallback rewrite for Vercel hosting
     ├── package.json
     ├── package-lock.json
     ├── vite.config.js            # Dev server (localhost:5173) & /api proxy to 127.0.0.1:4000
@@ -130,8 +132,8 @@ cp frontend/.env.example frontend/.env
 - `FRONTEND_ORIGIN=http://localhost:5173` (exact non-wildcard origin for CORS and CSRF validation)
 - `PGHOST=127.0.0.1`, `PGPORT=5432`, `PGDATABASE=trustvault_db`, `PGUSER=trustvault_app`
 - `PGPASSWORD=...` (strong local password matching the provisioned `trustvault_app` PostgreSQL role)
-- `COOKIE_SECURE=false` for local `http://localhost:5173` development (`COOKIE_SECURE=true` is mandatory when `NODE_ENV=production`)
-- `PRIVATE_STORAGE_DIR=storage/private` (must stay outside `frontend/`, `public/`, `dist/`, `src/`, and `tests/`)
+- `COOKIE_SECURE=false` for local `http://localhost:5173` development (`COOKIE_SECURE=true` is mandatory when `NODE_ENV=production`; use `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, and `TRUST_PROXY=1` for cross-origin HTTPS deployments such as Vercel + Render)
+- `STORAGE_DRIVER=local` by default (`PRIVATE_STORAGE_DIR=storage/private`, strictly outside `frontend/`, `public/`, `dist/`, `src/`, and `tests/`). For ephemeral containers such as Render Free, set `STORAGE_DRIVER=s3` with `STORAGE_S3_ENDPOINT`, `STORAGE_S3_REGION`, `STORAGE_S3_BUCKET`, `STORAGE_S3_ACCESS_KEY_ID`, `STORAGE_S3_SECRET_ACCESS_KEY`, optional `STORAGE_S3_KEY_PREFIX`, and `STORAGE_S3_FORCE_PATH_STYLE=true` targeting a strictly **private** Backblaze B2 S3-compatible bucket.
 
 ### Key Frontend Variables (`frontend/.env.example`)
 - `VITE_API_BASE_URL=` (leave empty in development to route `/api` through Vite's same-origin proxy cleanly)
@@ -161,10 +163,14 @@ cp frontend/.env.example frontend/.env
    psql -h 127.0.0.1 -p 5432 -U postgres -d trustvault_db -v ON_ERROR_STOP=1 -f backend/src/db/migrations/003_create_documents_and_permissions.sql
    psql -h 127.0.0.1 -p 5432 -U postgres -d trustvault_db -v ON_ERROR_STOP=1 -f backend/src/db/migrations/004_create_audit_logs_and_chain_state.sql
    ```
-3. Apply least-privilege role & function ownership hardening as DBA (`postgres`):
+3. Apply least-privilege role & function ownership hardening as DBA (`postgres`) on self-hosted PostgreSQL 19:
    ```bash
    psql -h 127.0.0.1 -p 5432 -U postgres -d trustvault_db -v ON_ERROR_STOP=1 -f backend/src/db/security_roles.sql
    ```
+4. **Managed PostgreSQL Alternative (Neon Free / non-superuser PaaS):**
+   - Managed providers without `SUPERUSER` (such as Neon Free) cannot run unmodified `security_roles.sql` because PostgreSQL 16+ `CREATEROLE` automatically creates `pg_auth_members` entries for the creating DBA role, tripping the strict `pg_auth_members` superuser guard.
+   - Apply `001`–`004` as the Neon database owner/DBA role, provision `trustvault_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`), and execute [security_roles_managed.sql](./backend/src/db/security_roles_managed.sql) instead (preserving `trustvault_app` least-privilege grants cleanly).
+   - **Honest DBA Threat Limitation:** Under `security_roles_managed.sql`, the Neon DBA role retains ownership of schema objects and `SECURITY DEFINER` `public.append_audit_log()` rather than isolated `NOLOGIN` role `trustvault_audit_owner`. Consequently, a compromised Neon DBA/console credential can bypass triggers or mutate `audit_logs`, whereas the running Express app (`trustvault_app`) retains identical `SELECT`-only isolation on audit tables.
 
 ---
 
@@ -224,10 +230,11 @@ cp frontend/.env.example frontend/.env
 
 ## Known Limitations & Production Requirements
 
-1. **Managed Cloud DB Parameterization Required Before Deployment:** `backend/src/config/env.js` and `backend/src/db/pool.js` currently enforce `PGDATABASE=trustvault_db` and `PGUSER=trustvault_app`. Deploying to managed PostgreSQL providers that assign custom database/user names requires updating configuration validation beforehand.
-2. **Local Disk Storage & OS Permissions:** Uploaded files reside on local private storage (`PRIVATE_STORAGE_DIR`), which is unsuitable for ephemeral container filesystems without persistent encrypted volumes and strict host/NTFS service-account ACLs.
-3. **In-Memory Rate Limiters & Cleanup Queue:** Auth/upload/audit rate limiters and storage `pendingCleanupRecords` are process-local in memory; multi-instance deployments require shared distributed coordination and disk reconciliation.
-4. **DBA/Root Trust Boundary & External Audit Shipping:** Database-level triggers protect against application-role tampering, not a compromised PostgreSQL superuser or host root account; production compliance requires off-host WORM/SIEM audit shipping.
-5. **Cross-Origin Deployments:** Deploying frontend and backend on different origins requires configuring `VITE_API_BASE_URL`, `FRONTEND_ORIGIN`, `COOKIE_SECURE=true`, HTTPS, and CORS `exposedHeaders` (`Content-Disposition`, `Retry-After`).
-6. **Structured Application Logs for HTTP 403:** Access-denied HTTP `403` events are emitted via the structured backend logger (`ACCESS_DENIED`) rather than written into the transactional database audit chain.
-7. **Deployment Status:** TrustVault is local- and isolated-integration verified only; cloud production deployment is not yet performed.
+1. **Managed Cloud DB Role Boundary (`security_roles_managed.sql` vs `security_roles.sql`):** `backend/src/config/env.js` and `backend/src/db/pool.js` enforce `PGDATABASE=trustvault_db` and `PGUSER=trustvault_app`. On managed non-superuser PostgreSQL providers (such as Neon Free), use `security_roles_managed.sql` so `trustvault_app` retains least privilege (`SELECT`-only audit tables, no `DELETE` on `document_permissions`), while recognizing that the Neon DBA/owner role owns `append_audit_log()` instead of an isolated `NOLOGIN` `trustvault_audit_owner`.
+2. **Ephemeral Containers vs Private Object Storage (`STORAGE_DRIVER=s3`):** Default `STORAGE_DRIVER=local` stores files on local disk (`PRIVATE_STORAGE_DIR`), which is ephemeral on free PaaS hosts such as Render Free. Enable `STORAGE_DRIVER=s3` with a **strictly private** Backblaze B2 bucket (and backend-only Express streaming) so files persist cleanly without exposing public or presigned storage URLs. Local `_staging` remains transient during multipart uploads and is cleaned on completion/failure.
+3. **In-Memory Rate Limiters & Cleanup Queue:** Auth/upload/audit rate limiters and storage `pendingCleanupRecords` are process-local in memory; multi-instance deployments or container restarts reset in-memory counters/queues and require external orphan reconciliation.
+4. **DBA/Root Trust Boundary & External Audit Shipping:** Database-level triggers protect against application-role tampering (`trustvault_app`), not a compromised PostgreSQL superuser, managed-DB DBA credential, or host root account; production compliance requires off-host WORM/SIEM audit shipping.
+5. **Cross-Origin Deployments & CORS Exposed Headers:** `backend/src/middleware/security.js` preserves strict exact-origin CORS matching (`FRONTEND_ORIGIN`) and exposes `Content-Disposition` and `Retry-After` (`exposedHeaders`) for cross-origin frontend downloads and `429` feedback; cross-origin deployments also require `VITE_API_BASE_URL`, `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, HTTPS, and `TRUST_PROXY=1`.
+6. **Free-Tier Quotas & Cold Starts ($0 Architecture):** Vercel Hobby (personal non-commercial terms), Render Free (15-minute idle spin-down with `~30–60s` cold starts), Neon Free (`0.5 GB` storage, scale-to-zero idle wake), and Backblaze B2 Free (`10 GB` storage, free egress capped at `3x` average monthly stored volume) carry free-tier capacity/dormancy limits unsuitable for high-throughput commercial workloads.
+7. **Structured Application Logs for HTTP 403:** Access-denied HTTP `403` events are emitted via the structured backend logger (`ACCESS_DENIED`) rather than written into the transactional database audit chain.
+8. **Deployment Status:** Application code and `$0` deployment adapters/configuration are verified locally and via offline unit/contract tests; live cloud deployment to Vercel/Render/Neon/Backblaze B2 remains pending separate authorization.

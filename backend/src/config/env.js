@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 export const ALLOWED_NODE_ENVS = Object.freeze(['development', 'test', 'production']);
 export const ALLOWED_LOG_LEVELS = Object.freeze(['error', 'warn', 'info', 'debug']);
 export const ALLOWED_SAME_SITE_POLICIES = Object.freeze(['strict', 'lax', 'none']);
+export const ALLOWED_STORAGE_DRIVERS = Object.freeze(['local', 's3']);
+export const DEFAULT_STORAGE_DRIVER = 'local';
 export const REQUIRED_PG_DATABASE = 'trustvault_db';
 export const REQUIRED_PG_USER = 'trustvault_app';
 export const PRIVILEGED_PG_USERS = Object.freeze([
@@ -371,6 +373,86 @@ function parsePrivateStorageDir(rawEnv) {
   return canonicalCandidate;
 }
 
+function parseS3StorageConfig(rawEnv, nodeEnv) {
+  const endpointRaw = readRequiredString(rawEnv, 'STORAGE_S3_ENDPOINT');
+  if (endpointRaw.includes('*')) {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" cannot contain wildcards.');
+  }
+  let parsedEndpoint;
+  try {
+    parsedEndpoint = new URL(endpointRaw);
+  } catch {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" must be a valid HTTP or HTTPS URL.');
+  }
+  if (parsedEndpoint.protocol !== 'https:' && parsedEndpoint.protocol !== 'http:') {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" must use https: or http: protocol.');
+  }
+  if (nodeEnv === 'production' && parsedEndpoint.protocol !== 'https:') {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" must use https: in production.');
+  }
+  if (parsedEndpoint.username || parsedEndpoint.password) {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" must not include URL credentials.');
+  }
+  if (parsedEndpoint.search || parsedEndpoint.hash) {
+    throw new Error('Configuration error: "STORAGE_S3_ENDPOINT" must not include query or fragment components.');
+  }
+  const normalizedEndpoint = parsedEndpoint.pathname === '/' ? parsedEndpoint.origin : parsedEndpoint.toString().replace(/\/+$/, '');
+
+  const region = readRequiredString(rawEnv, 'STORAGE_S3_REGION');
+  if (!/^[a-zA-Z0-9-]{2,64}$/.test(region)) {
+    throw new Error('Configuration error: "STORAGE_S3_REGION" contains invalid characters.');
+  }
+
+  const bucket = readRequiredString(rawEnv, 'STORAGE_S3_BUCKET');
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || bucket.includes('..')) {
+    throw new Error('Configuration error: "STORAGE_S3_BUCKET" must be a valid private bucket name.');
+  }
+
+  const accessKeyId = readRequiredString(rawEnv, 'STORAGE_S3_ACCESS_KEY_ID', { secret: true }).trim();
+  const secretAccessKey = readRequiredString(rawEnv, 'STORAGE_S3_SECRET_ACCESS_KEY', { secret: true });
+  if (secretAccessKey.trim().length === 0) {
+    throw new Error('Configuration error: missing or empty required environment variable "STORAGE_S3_SECRET_ACCESS_KEY".');
+  }
+
+  let keyPrefix = '';
+  const rawPrefix = rawEnv.STORAGE_S3_KEY_PREFIX;
+  if (rawPrefix !== undefined) {
+    if (typeof rawPrefix !== 'string') {
+      throw new Error('Configuration error: "STORAGE_S3_KEY_PREFIX" must be a string.');
+    }
+    if (CONTROL_CHAR_PATTERN.test(rawPrefix)) {
+      throw new Error('Configuration error: "STORAGE_S3_KEY_PREFIX" contains invalid control characters.');
+    }
+    const trimmedPrefix = rawPrefix.trim();
+    if (trimmedPrefix.length > 0) {
+      if (
+        trimmedPrefix.startsWith('/') ||
+        trimmedPrefix.endsWith('/') ||
+        trimmedPrefix.includes('\\') ||
+        trimmedPrefix.includes('..') ||
+        !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(trimmedPrefix)
+      ) {
+        throw new Error(
+          'Configuration error: "STORAGE_S3_KEY_PREFIX" must be a clean relative prefix (e.g., "trustvault/documents").'
+        );
+      }
+      keyPrefix = trimmedPrefix;
+    }
+  }
+
+  const forcePathStyle = parseOptionalStrictBoolean(rawEnv, 'STORAGE_S3_FORCE_PATH_STYLE', true);
+
+  return {
+    endpoint: normalizedEndpoint,
+    region,
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+    keyPrefix,
+    forcePathStyle,
+  };
+}
+
 /**
  * Validate raw environment variables fail-closed and return a deeply frozen configuration object.
  * Never logs or echoes secret values on failure.
@@ -479,7 +561,14 @@ export function verifyConfig(rawEnv) {
     1000000,
     DEFAULT_AUTH_RATE_LIMIT_MAX_ENTRIES
   );
+  const storageDriver = parseOptionalEnum(
+    rawEnv,
+    'STORAGE_DRIVER',
+    ALLOWED_STORAGE_DRIVERS,
+    DEFAULT_STORAGE_DRIVER
+  );
   const privateStorageDir = parsePrivateStorageDir(rawEnv);
+  const s3StorageConfig = storageDriver === 's3' ? parseS3StorageConfig(rawEnv, nodeEnv) : null;
   const maxDocumentSizeBytes = parseOptionalStrictInteger(
     rawEnv,
     'MAX_DOCUMENT_SIZE_BYTES',
@@ -556,8 +645,10 @@ export function verifyConfig(rawEnv) {
       level: logLevel,
     },
     storage: {
+      driver: storageDriver,
       privateDir: privateStorageDir,
       maxDocumentSizeBytes,
+      s3: s3StorageConfig,
     },
     upload: {
       rateLimit: {

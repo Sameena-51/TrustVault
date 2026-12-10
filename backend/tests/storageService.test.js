@@ -750,3 +750,263 @@ test('Phase 7: openStoredFileStream streams validated PDF, PNG, JPEG, and multi-
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+function createFakeS3Client({ objects = new Map(), forcePutPreconditionFailures = 0 } = {}) {
+  const recordedCommands = [];
+  let remainingPreconditionFailures = forcePutPreconditionFailures;
+
+  async function readBodyToBuffer(body) {
+    if (Buffer.isBuffer(body)) return body;
+    const chunks = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  return {
+    objects,
+    recordedCommands,
+    async send(command) {
+      const name = command?.constructor?.name;
+      const input = command?.input ?? {};
+      recordedCommands.push({ name, input });
+
+      if (name === 'HeadObjectCommand') {
+        const entry = objects.get(input.Key);
+        if (!entry) {
+          const err = new Error('NotFound');
+          err.name = 'NotFound';
+          err.$metadata = { httpStatusCode: 404 };
+          throw err;
+        }
+        return {
+          ContentLength: entry.buffer.length,
+          ContentType: entry.contentType,
+        };
+      }
+
+      if (name === 'PutObjectCommand') {
+        if (remainingPreconditionFailures > 0) {
+          remainingPreconditionFailures -= 1;
+          const err = new Error('PreconditionFailed');
+          err.name = 'PreconditionFailed';
+          err.$metadata = { httpStatusCode: 412 };
+          throw err;
+        }
+        if (input.IfNoneMatch === '*' && objects.has(input.Key)) {
+          const err = new Error('PreconditionFailed');
+          err.name = 'PreconditionFailed';
+          err.$metadata = { httpStatusCode: 412 };
+          throw err;
+        }
+        const buf = await readBodyToBuffer(input.Body);
+        objects.set(input.Key, {
+          buffer: buf,
+          contentType: input.ContentType,
+          lastModified: new Date(Date.now() - 7200000),
+        });
+        return { ETag: '"fixture-etag"' };
+      }
+
+      if (name === 'GetObjectCommand') {
+        const entry = objects.get(input.Key);
+        if (!entry) {
+          const err = new Error('NoSuchKey');
+          err.name = 'NoSuchKey';
+          err.$metadata = { httpStatusCode: 404 };
+          throw err;
+        }
+        let slice = entry.buffer;
+        if (typeof input.Range === 'string') {
+          const match = /^bytes=(\d+)-(\d+)$/.exec(input.Range);
+          if (match) {
+            const start = Number.parseInt(match[1], 10);
+            const end = Number.parseInt(match[2], 10);
+            slice = entry.buffer.subarray(start, end + 1);
+          }
+        }
+        const { Readable } = await import('node:stream');
+        return {
+          ContentLength: slice.length,
+          Body: Readable.from([slice]),
+        };
+      }
+
+      if (name === 'DeleteObjectCommand') {
+        objects.delete(input.Key);
+        return {};
+      }
+
+      if (name === 'ListObjectsV2Command') {
+        const prefix = input.Prefix ?? '';
+        const contents = [];
+        for (const [key, entry] of objects.entries()) {
+          if (key.startsWith(prefix)) {
+            contents.push({ Key: key, LastModified: entry.lastModified ?? new Date(0) });
+          }
+        }
+        return {
+          Contents: contents,
+          IsTruncated: false,
+        };
+      }
+
+      throw new Error(`Unexpected S3 command in test fake: ${name}`);
+    },
+  };
+}
+
+test('S3 private storage driver supports upload, conditional no-overwrite, verified range/stream read, idempotent delete, and orphan scan', async () => {
+  async function collectStream(readStream) {
+    const chunks = [];
+    for await (const chunk of readStream) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-s3-stage-'));
+  const stream = createCaptureStream();
+  const logger = createLogger({ level: 'error', stream });
+  const objects = new Map();
+
+  try {
+    // Verify default S3Client construction succeeds with Backblaze B2 options (without making network calls)
+    const defaultClientStorage = createStorageService({
+      driver: 's3',
+      privateDir,
+      maxDocumentSizeBytes: 1024 * 1024,
+      s3: {
+        endpoint: 'https://s3.us-west-004.backblazeb2.com',
+        region: 'us-west-004',
+        bucket: 'trustvault-private-bucket',
+        accessKeyId: '004fixturekeyid',
+        secretAccessKey: 'fixture-secret-key',
+        forcePathStyle: true,
+      },
+      logger,
+    });
+    assert.equal(typeof defaultClientStorage.storeBuffer, 'function');
+
+    const collidingUuid = '11111111-1111-4111-8111-111111111111';
+    const secondUuid = '22222222-2222-4222-8222-222222222222';
+    const thirdUuid = '33333333-3333-4333-8333-333333333333';
+    let uuidSeq = 0;
+
+    // Pre-populate first key to test HeadObject collision avoidance without overwriting
+    const existingSentinel = createValidPdfBuffer('EXISTING SENTINEL IN S3');
+    objects.set(`documents/${collidingUuid}.pdf`, {
+      buffer: existingSentinel,
+      contentType: 'application/pdf',
+      lastModified: new Date(0),
+    });
+
+    // Also force one PutObject 412 PreconditionFailed race on secondUuid so retry moves to thirdUuid
+    const fakeS3Client = createFakeS3Client({ objects, forcePutPreconditionFailures: 1 });
+    const storage = createStorageService({
+      driver: 's3',
+      privateDir,
+      maxDocumentSizeBytes: 1024 * 1024,
+      s3: {
+        bucket: 'trustvault-private-bucket',
+        keyPrefix: 'documents',
+      },
+      s3Client: fakeS3Client,
+      uuidFn: () => {
+        uuidSeq += 1;
+        // call 1 = staging uuid, call 2 = collidingUuid (HeadObject hit), call 3 = secondUuid (412 race), call 4 = thirdUuid
+        if (uuidSeq === 2) return collidingUuid;
+        if (uuidSeq === 3) return secondUuid;
+        if (uuidSeq === 4) return thirdUuid;
+        return crypto.randomUUID();
+      },
+      logger,
+    });
+
+    const pdfBuf = createValidPdfBuffer('Private Backblaze B2 Payload');
+    const expectedSha = crypto.createHash('sha256').update(pdfBuf).digest('hex');
+
+    const stored = await storage.storeBuffer({
+      buffer: pdfBuf,
+      originalFilename: 'Board-Report.pdf',
+      declaredMimeType: 'application/pdf',
+    });
+
+    assert.equal(stored.storageKey, `${thirdUuid}.pdf`);
+    assert.equal(stored.sha256Checksum, expectedSha);
+    assert.equal(stored.sizeBytes, pdfBuf.length);
+    assert.deepEqual(objects.get(`documents/${collidingUuid}.pdf`).buffer, existingSentinel);
+    assert.deepEqual(objects.get(`documents/${thirdUuid}.pdf`).buffer, pdfBuf);
+
+    // Local staging directory must be completely clean after upload
+    assert.deepEqual(fs.readdirSync(path.join(privateDir, '_staging')), []);
+
+    // Verify PutObject used private bucket + IfNoneMatch: '*'
+    const putCmd = fakeS3Client.recordedCommands.filter((c) => c.name === 'PutObjectCommand').at(-1);
+    assert.equal(putCmd.input.Bucket, 'trustvault-private-bucket');
+    assert.equal(putCmd.input.Key, `documents/${thirdUuid}.pdf`);
+    assert.equal(putCmd.input.IfNoneMatch, '*');
+    assert.equal(putCmd.input.ContentLength, pdfBuf.length);
+
+    // Verified S3 stream read works and streams exact bytes
+    const opened = await storage.openStoredFileStream({
+      storageKey: stored.storageKey,
+      expectedMimeType: 'application/pdf',
+      expectedSizeBytes: pdfBuf.length,
+    });
+    assert.equal(opened.sizeBytes, pdfBuf.length);
+    assert.deepEqual(await collectStream(opened.stream), pdfBuf);
+
+    // Tampered object content masquerading as text/plain must fail before stream returns -> 415
+    const txtKey = '44444444-4444-4444-8444-444444444444.txt';
+    const xssBuf = Buffer.from('<script>alert(1)</script>', 'utf8');
+    objects.set(`documents/${txtKey}`, {
+      buffer: xssBuf,
+      contentType: 'text/plain',
+      lastModified: new Date(0),
+    });
+    await assert.rejects(
+      () =>
+        storage.openStoredFileStream({
+          storageKey: txtKey,
+          expectedMimeType: 'text/plain',
+          expectedSizeBytes: xssBuf.length,
+        }),
+      (err) => err instanceof AppError && err.statusCode === 415 && err.code === 'UNSUPPORTED_MEDIA_TYPE'
+    );
+
+    // Orphan scan reports untracked keys read-only without deleting
+    const orphans = await storage.detectOrphanFiles({
+      knownStorageKeys: new Set([stored.storageKey]),
+    });
+    assert.equal(orphans.untrackedStorageKeys.includes(`${collidingUuid}.pdf`), true);
+    assert.equal(orphans.untrackedStorageKeys.includes(txtKey), true);
+    assert.equal(orphans.untrackedStorageKeys.includes(stored.storageKey), false);
+
+    // Delete succeeds and is idempotent
+    assert.deepEqual(await storage.deleteStoredFile(stored.storageKey), { deleted: true });
+    assert.equal(objects.has(`documents/${stored.storageKey}`), false);
+    assert.deepEqual(await storage.deleteStoredFile(stored.storageKey), {
+      deleted: false,
+      reason: 'NOT_FOUND',
+    });
+
+    // Missing object stream returns 500 STORAGE_ERROR safely without leaking bucket/key details
+    await assert.rejects(
+      () =>
+        storage.openStoredFileStream({
+          storageKey: stored.storageKey,
+          expectedMimeType: 'application/pdf',
+          expectedSizeBytes: pdfBuf.length,
+        }),
+      (err) =>
+        err instanceof AppError &&
+        err.statusCode === 500 &&
+        err.code === 'STORAGE_ERROR' &&
+        !err.message.includes('trustvault-private-bucket')
+    );
+  } finally {
+    fs.rmSync(privateDir, { recursive: true, force: true });
+  }
+});

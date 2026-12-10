@@ -109,6 +109,7 @@ test('CORS allows configured FRONTEND_ORIGIN, supports preflight, permits no-Ori
   assert.equal(allowedRes.status, 200);
   assert.equal(allowedRes.headers['access-control-allow-origin'], 'http://localhost:5173');
   assert.equal(allowedRes.headers['access-control-allow-credentials'], 'true');
+  assert.equal(allowedRes.headers['access-control-expose-headers'], 'Content-Disposition,Retry-After');
 
   const preflightRes = await request(app)
     .options('/api/health')

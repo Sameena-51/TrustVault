@@ -2,7 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { AppError } from '../utils/appError.js';
 import {
   ALLOWED_DOCUMENT_TYPES,
@@ -40,8 +49,15 @@ function mapStorageFailure(err, operation, logger) {
   if (err instanceof AppError) {
     return err;
   }
-  const errorCode = typeof err?.code === 'string' ? err.code : 'UNKNOWN';
-  // Never include absolute filesystem paths in error messages or log metadata.
+  const errorCode =
+    typeof err?.code === 'string'
+      ? err.code
+      : typeof err?.name === 'string'
+        ? err.name
+        : typeof err?.$metadata?.httpStatusCode === 'number'
+          ? `HTTP_${err.$metadata.httpStatusCode}`
+          : 'UNKNOWN';
+  // Never include absolute filesystem paths, bucket endpoints, or credentials in error messages or logs.
   logger?.error('Private storage operation failed', {
     operation,
     errorCode,
@@ -50,6 +66,76 @@ function mapStorageFailure(err, operation, logger) {
     statusCode: 500,
     code: 'STORAGE_ERROR',
   });
+}
+
+function isS3NotFoundError(err) {
+  return (
+    err?.$metadata?.httpStatusCode === 404 ||
+    err?.name === 'NotFound' ||
+    err?.name === 'NoSuchKey' ||
+    err?.Code === 'NotFound' ||
+    err?.Code === 'NoSuchKey'
+  );
+}
+
+function isS3CollisionError(err) {
+  return (
+    err?.code === 'EEXIST' ||
+    err?.$metadata?.httpStatusCode === 412 ||
+    err?.$metadata?.httpStatusCode === 409 ||
+    err?.name === 'PreconditionFailed' ||
+    err?.name === 'ConditionalRequestConflict' ||
+    err?.Code === 'PreconditionFailed' ||
+    err?.Code === 'ConditionalRequestConflict'
+  );
+}
+
+function toNodeReadable(body) {
+  if (!body) {
+    throw new Error('Empty S3 response body stream.');
+  }
+  if (typeof body.pipe === 'function') {
+    return body;
+  }
+  if (typeof body.getReader === 'function') {
+    return Readable.fromWeb(body);
+  }
+  if (typeof body[Symbol.asyncIterator] === 'function') {
+    return Readable.from(body);
+  }
+  if (Buffer.isBuffer(body) || typeof body === 'string' || body instanceof Uint8Array) {
+    return Readable.from(Buffer.from(body));
+  }
+  throw new Error('Unsupported S3 response body stream type.');
+}
+
+async function readStreamToBuffer(body, maxBytes) {
+  if (Buffer.isBuffer(body)) {
+    return body;
+  }
+  if (body instanceof Uint8Array) {
+    return Buffer.from(body);
+  }
+  if (typeof body?.transformToByteArray === 'function') {
+    const arr = await body.transformToByteArray();
+    return Buffer.from(arr);
+  }
+  const readable = toNodeReadable(body);
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of readable) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      readable.destroy?.();
+      throw new AppError('Stored document verification buffer exceeded limit.', {
+        statusCode: 500,
+        code: 'STORAGE_ERROR',
+      });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
 }
 
 /**
@@ -79,14 +165,20 @@ export function assertValidStorageKey(storageKey) {
  * PRIVATE_STORAGE_DIR restricting access solely to the runtime service account and administrators.
  */
 export function createStorageService({
+  driver = 'local',
   privateDir,
   maxDocumentSizeBytes,
+  s3 = null,
+  s3Client = null,
   uuidFn = crypto.randomUUID,
   fsPromises = fsp,
   fsSync = fs,
   nowFn = () => Date.now(),
   logger,
 } = {}) {
+  if (driver !== 'local' && driver !== 's3') {
+    throw new Error('Storage service configuration error: driver must be "local" or "s3".');
+  }
   if (typeof privateDir !== 'string' || privateDir.trim().length === 0) {
     throw new Error('Storage service configuration error: privateDir is required.');
   }
@@ -95,6 +187,61 @@ export function createStorageService({
   }
   if (typeof uuidFn !== 'function') {
     throw new Error('Storage service configuration error: uuidFn must be a function.');
+  }
+
+  let s3Bucket = null;
+  let s3KeyPrefix = '';
+  let activeS3Client = null;
+  if (driver === 's3') {
+    if (!s3 || typeof s3.bucket !== 'string' || s3.bucket.trim().length === 0) {
+      throw new Error('Storage service configuration error: s3.bucket is required when driver is "s3".');
+    }
+    s3Bucket = s3.bucket.trim();
+    s3KeyPrefix =
+      typeof s3.keyPrefix === 'string' ? s3.keyPrefix.trim().replace(/^\/+|\/+$/g, '') : '';
+    if (s3Client) {
+      if (typeof s3Client.send !== 'function') {
+        throw new Error('Storage service configuration error: s3Client must expose send().');
+      }
+      activeS3Client = s3Client;
+    } else {
+      if (
+        typeof s3.endpoint !== 'string' ||
+        typeof s3.region !== 'string' ||
+        typeof s3.accessKeyId !== 'string' ||
+        typeof s3.secretAccessKey !== 'string'
+      ) {
+        throw new Error(
+          'Storage service configuration error: s3 endpoint, region, and credentials are required when driver is "s3".'
+        );
+      }
+      activeS3Client = new S3Client({
+        endpoint: s3.endpoint,
+        region: s3.region,
+        forcePathStyle: s3.forcePathStyle !== false,
+        credentials: {
+          accessKeyId: s3.accessKeyId,
+          secretAccessKey: s3.secretAccessKey,
+        },
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
+      });
+    }
+  }
+
+  function toS3ObjectKey(storageKey) {
+    assertValidStorageKey(storageKey);
+    return s3KeyPrefix ? `${s3KeyPrefix}/${storageKey}` : storageKey;
+  }
+
+  function stripS3Prefix(objectKey) {
+    if (!s3KeyPrefix) {
+      return objectKey;
+    }
+    const prefixWithSlash = `${s3KeyPrefix}/`;
+    return objectKey.startsWith(prefixWithSlash)
+      ? objectKey.slice(prefixWithSlash.length)
+      : objectKey;
   }
 
   const configuredRoot = path.resolve(privateDir);
@@ -482,6 +629,71 @@ export function createStorageService({
     }
   }
 
+  async function promoteToS3WithoutOverwrite(stagedPath, storageKey, mimeType, expectedBytes) {
+    const objectKey = toS3ObjectKey(storageKey);
+
+    try {
+      await activeS3Client.send(
+        new HeadObjectCommand({
+          Bucket: s3Bucket,
+          Key: objectKey,
+        })
+      );
+      const existsErr = new Error('Storage object key already exists.');
+      existsErr.code = 'EEXIST';
+      throw existsErr;
+    } catch (headErr) {
+      if (headErr?.code === 'EEXIST') {
+        throw headErr;
+      }
+      if (!isS3NotFoundError(headErr)) {
+        throw headErr;
+      }
+    }
+
+    const readStream = fsSync.createReadStream(stagedPath);
+    let streamClosed = false;
+    readStream.once('close', () => {
+      streamClosed = true;
+    });
+    const swallowStreamError = () => {};
+    readStream.on('error', swallowStreamError);
+    try {
+      await activeS3Client.send(
+        new PutObjectCommand({
+          Bucket: s3Bucket,
+          Key: objectKey,
+          Body: readStream,
+          ContentLength: expectedBytes,
+          ContentType: mimeType,
+          IfNoneMatch: '*',
+        })
+      );
+    } catch (putErr) {
+      if (isS3CollisionError(putErr)) {
+        const existsErr = new Error('Storage object key collision during upload.');
+        existsErr.code = 'EEXIST';
+        throw existsErr;
+      }
+      throw putErr;
+    } finally {
+      if (!streamClosed && !readStream.closed) {
+        await new Promise((resolve) => {
+          readStream.once('close', resolve);
+          if (!readStream.destroyed) {
+            readStream.destroy();
+          }
+          setImmediate(() => {
+            if (streamClosed || readStream.closed) {
+              resolve();
+            }
+          });
+        });
+      }
+      readStream.off('error', swallowStreamError);
+    }
+  }
+
   /**
    * Validate a staged upload file on disk, compute SHA-256 checksum & size, and promote atomically
    * without overwriting existing files. Cleans up staging files in all outcomes.
@@ -508,10 +720,19 @@ export function createStorageService({
       for (let attempt = 0; attempt < MAX_COLLISION_RETRIES; attempt += 1) {
         const candidateKey = `${String(uuidFn()).toLowerCase()}${expectedType.canonicalExtension}`;
         assertValidStorageKey(candidateKey);
-        const { targetPath } = await resolveContainedTargetPath(candidateKey);
 
         try {
-          await promoteWithoutOverwrite(stagedPath, targetPath, sizeBytes);
+          if (driver === 's3') {
+            await promoteToS3WithoutOverwrite(
+              stagedPath,
+              candidateKey,
+              expectedType.mimeType,
+              sizeBytes
+            );
+          } else {
+            const { targetPath } = await resolveContainedTargetPath(candidateKey);
+            await promoteWithoutOverwrite(stagedPath, targetPath, sizeBytes);
+          }
           return Object.freeze({
             storageKey: candidateKey,
             originalFilename: safeOriginalFilename,
@@ -642,6 +863,30 @@ export function createStorageService({
    */
   async function deleteStoredFile(storageKey) {
     try {
+      if (driver === 's3') {
+        const objectKey = toS3ObjectKey(storageKey);
+        try {
+          await activeS3Client.send(
+            new HeadObjectCommand({
+              Bucket: s3Bucket,
+              Key: objectKey,
+            })
+          );
+        } catch (headErr) {
+          if (isS3NotFoundError(headErr)) {
+            return { deleted: false, reason: 'NOT_FOUND' };
+          }
+          throw headErr;
+        }
+        await activeS3Client.send(
+          new DeleteObjectCommand({
+            Bucket: s3Bucket,
+            Key: objectKey,
+          })
+        );
+        return { deleted: true };
+      }
+
       const { rootReal, targetPath } = await resolveContainedTargetPath(storageKey);
       return await safeUnlinkNonSymlink(targetPath, rootReal, 'delete_stored_file');
     } catch (err) {
@@ -665,19 +910,46 @@ export function createStorageService({
     const staleStagingFiles = [];
     const unexpectedEntries = [];
 
-    const rootEntries = await fsPromises.readdir(rootReal, { withFileTypes: true });
-    for (const entry of rootEntries) {
-      if (entry.name === STAGING_DIR_NAME || entry.name === '.gitkeep') {
-        continue;
-      }
-      const fullPath = path.join(rootReal, entry.name);
-      const st = await fsPromises.lstat(fullPath);
-      if (st.isSymbolicLink() || !st.isFile() || !STORAGE_KEY_PATTERN.test(entry.name)) {
-        unexpectedEntries.push(entry.name);
-        continue;
-      }
-      if (!knownSet.has(entry.name) && st.mtimeMs <= cutoffMs) {
-        untrackedStorageKeys.push(entry.name);
+    if (driver === 's3') {
+      let continuationToken;
+      const listPrefix = s3KeyPrefix ? `${s3KeyPrefix}/` : undefined;
+      do {
+        const listRes = await activeS3Client.send(
+          new ListObjectsV2Command({
+            Bucket: s3Bucket,
+            ...(listPrefix ? { Prefix: listPrefix } : {}),
+            ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+          })
+        );
+        for (const obj of listRes.Contents ?? []) {
+          const rawKey = typeof obj?.Key === 'string' ? obj.Key : '';
+          const storageKey = stripS3Prefix(rawKey);
+          if (!STORAGE_KEY_PATTERN.test(storageKey)) {
+            unexpectedEntries.push(storageKey || rawKey);
+            continue;
+          }
+          const modifiedMs = obj.LastModified instanceof Date ? obj.LastModified.getTime() : 0;
+          if (!knownSet.has(storageKey) && modifiedMs <= cutoffMs) {
+            untrackedStorageKeys.push(storageKey);
+          }
+        }
+        continuationToken = listRes.IsTruncated ? listRes.NextContinuationToken : undefined;
+      } while (continuationToken);
+    } else {
+      const rootEntries = await fsPromises.readdir(rootReal, { withFileTypes: true });
+      for (const entry of rootEntries) {
+        if (entry.name === STAGING_DIR_NAME || entry.name === '.gitkeep') {
+          continue;
+        }
+        const fullPath = path.join(rootReal, entry.name);
+        const st = await fsPromises.lstat(fullPath);
+        if (st.isSymbolicLink() || !st.isFile() || !STORAGE_KEY_PATTERN.test(entry.name)) {
+          unexpectedEntries.push(entry.name);
+          continue;
+        }
+        if (!knownSet.has(entry.name) && st.mtimeMs <= cutoffMs) {
+          untrackedStorageKeys.push(entry.name);
+        }
       }
     }
 
@@ -705,7 +977,7 @@ export function createStorageService({
     Object.values(ALLOWED_DOCUMENT_TYPES).map((entry) => [entry.mimeType, entry])
   );
 
-  async function verifyStoredFileHandle({ handle, size, expectedKind }) {
+  function verifyStoredHeaderAndTail({ headSlice, tailSlice, size, expectedKind }) {
     if (size <= 0) {
       throw new AppError('Stored document content is empty.', {
         statusCode: 500,
@@ -717,22 +989,6 @@ export function createStorageService({
         statusCode: 500,
         code: 'STORAGE_ERROR',
       });
-    }
-
-    const headLen = Math.min(HEADER_CAPTURE_BYTES, size);
-    const headBuf = Buffer.alloc(headLen);
-    const { bytesRead: headRead } = await handle.read(headBuf, 0, headLen, 0);
-    const headSlice = headBuf.subarray(0, headRead);
-
-    let tailSlice = headSlice;
-    if (expectedKind === 'pdf' || expectedKind === 'jpeg') {
-      if (size > headLen) {
-        const tailLen = Math.min(TAIL_CAPTURE_BYTES, size);
-        const tailOffset = size - tailLen;
-        const tailBuf = Buffer.alloc(tailLen);
-        const { bytesRead: tailRead } = await handle.read(tailBuf, 0, tailLen, tailOffset);
-        tailSlice = tailBuf.subarray(0, tailRead);
-      }
     }
 
     if (expectedKind === 'pdf') {
@@ -776,7 +1032,7 @@ export function createStorageService({
       try {
         // Streaming decode prevents throwing on a multi-byte UTF-8 sequence split at HEADER_CAPTURE_BYTES.
         const textDecoder = new TextDecoder('utf-8', { fatal: true });
-        decoded = textDecoder.decode(headSlice, { stream: size > headLen });
+        decoded = textDecoder.decode(headSlice, { stream: size > headSlice.length });
       } catch {
         throw new AppError('Stored document failed format verification.', {
           statusCode: 415,
@@ -792,6 +1048,121 @@ export function createStorageService({
           code: 'UNSUPPORTED_MEDIA_TYPE',
         });
       }
+    }
+  }
+
+  async function verifyStoredFileHandle({ handle, size, expectedKind }) {
+    if (size <= 0) {
+      throw new AppError('Stored document content is empty.', {
+        statusCode: 500,
+        code: 'STORAGE_ERROR',
+      });
+    }
+    if (size > maxDocumentSizeBytes) {
+      throw new AppError('Stored document exceeds the maximum allowed document size.', {
+        statusCode: 500,
+        code: 'STORAGE_ERROR',
+      });
+    }
+
+    const headLen = Math.min(HEADER_CAPTURE_BYTES, size);
+    const headBuf = Buffer.alloc(headLen);
+    const { bytesRead: headRead } = await handle.read(headBuf, 0, headLen, 0);
+    const headSlice = headBuf.subarray(0, headRead);
+
+    let tailSlice = headSlice;
+    if (expectedKind === 'pdf' || expectedKind === 'jpeg') {
+      if (size > headLen) {
+        const tailLen = Math.min(TAIL_CAPTURE_BYTES, size);
+        const tailOffset = size - tailLen;
+        const tailBuf = Buffer.alloc(tailLen);
+        const { bytesRead: tailRead } = await handle.read(tailBuf, 0, tailLen, tailOffset);
+        tailSlice = tailBuf.subarray(0, tailRead);
+      }
+    }
+
+    verifyStoredHeaderAndTail({ headSlice, tailSlice, size, expectedKind });
+  }
+
+  async function openStoredS3Stream({ storageKey, typeSpec, expectedSizeBytes }) {
+    const objectKey = toS3ObjectKey(storageKey);
+
+    try {
+      const headRes = await activeS3Client.send(
+        new HeadObjectCommand({
+          Bucket: s3Bucket,
+          Key: objectKey,
+        })
+      );
+      const size = Number(headRes?.ContentLength);
+      if (!Number.isSafeInteger(size) || size <= 0) {
+        throw new AppError('Stored document size metadata is invalid.', {
+          statusCode: 500,
+          code: 'STORAGE_ERROR',
+        });
+      }
+      if (size > maxDocumentSizeBytes) {
+        throw new AppError('Stored document exceeds the maximum allowed document size.', {
+          statusCode: 500,
+          code: 'STORAGE_ERROR',
+        });
+      }
+      if (
+        expectedSizeBytes !== undefined &&
+        (!Number.isSafeInteger(expectedSizeBytes) || size !== expectedSizeBytes)
+      ) {
+        throw new AppError('Stored document size does not match verified metadata.', {
+          statusCode: 500,
+          code: 'STORAGE_ERROR',
+        });
+      }
+
+      const headLen = Math.min(HEADER_CAPTURE_BYTES, size);
+      const headObj = await activeS3Client.send(
+        new GetObjectCommand({
+          Bucket: s3Bucket,
+          Key: objectKey,
+          Range: `bytes=0-${headLen - 1}`,
+        })
+      );
+      const headSlice = await readStreamToBuffer(headObj.Body, headLen);
+
+      let tailSlice = headSlice;
+      if ((typeSpec.kind === 'pdf' || typeSpec.kind === 'jpeg') && size > headLen) {
+        const tailLen = Math.min(TAIL_CAPTURE_BYTES, size);
+        const tailStart = size - tailLen;
+        const tailObj = await activeS3Client.send(
+          new GetObjectCommand({
+            Bucket: s3Bucket,
+            Key: objectKey,
+            Range: `bytes=${tailStart}-${size - 1}`,
+          })
+        );
+        tailSlice = await readStreamToBuffer(tailObj.Body, tailLen);
+      }
+
+      verifyStoredHeaderAndTail({
+        headSlice,
+        tailSlice,
+        size,
+        expectedKind: typeSpec.kind,
+      });
+
+      const fullObj = await activeS3Client.send(
+        new GetObjectCommand({
+          Bucket: s3Bucket,
+          Key: objectKey,
+        })
+      );
+
+      return {
+        stream: toNodeReadable(fullObj.Body),
+        sizeBytes: size,
+        mimeType: typeSpec.mimeType,
+        kind: typeSpec.kind,
+      };
+    } catch (err) {
+      throw mapStorageFailure(err, 'open_stored_file_stream', logger);
     }
   }
 
@@ -811,6 +1182,10 @@ export function createStorageService({
         statusCode: 415,
         code: 'UNSUPPORTED_MEDIA_TYPE',
       });
+    }
+
+    if (driver === 's3') {
+      return openStoredS3Stream({ storageKey, typeSpec, expectedSizeBytes });
     }
 
     const { rootReal, targetPath } = await resolveContainedTargetPath(storageKey);

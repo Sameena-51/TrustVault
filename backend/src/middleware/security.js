@@ -43,6 +43,7 @@ export function applySecurityMiddleware(app, config) {
       'X-Request-Id',
       ...(config.csrf?.headerName ? [config.csrf.headerName] : []),
     ],
+    exposedHeaders: ['Content-Disposition', 'Retry-After'],
     optionsSuccessStatus: 204,
   };
 

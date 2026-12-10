@@ -112,8 +112,9 @@ All domain tables use `UUID` primary keys (`gen_random_uuid()`), `TIMESTAMPTZ` U
 
 1. **PostgreSQL Superuser / Host Root Compromise:** A PostgreSQL superuser (`postgres`) or OS root user can disable triggers (`ALTER TABLE ... DISABLE TRIGGER ALL`), modify `audit_logs`, recompute hashes, and rewrite `audit_chain_state` cleanly.
 2. **Database Backup Rollback:** Restoring an older database backup produces an internally valid chain up to the snapshot time while erasing subsequent events.
-3. **Mitigations & Residual Risk:**
-   - Runtime backend runs strictly as `trustvault_app` (`NOSUPERUSER`, read-only on `audit_logs` and `audit_chain_state`), while `append_audit_log()` is owned by `NOLOGIN` role `trustvault_audit_owner`.
+3. **Mitigations & Residual Risk (Including Managed PostgreSQL):**
+   - On self-hosted PostgreSQL 19 (`backend/src/db/security_roles.sql`), runtime backend runs strictly as `trustvault_app` (`NOSUPERUSER`, `SELECT`-only on `audit_logs` and `audit_chain_state`), while `append_audit_log()` is owned by locked `NOLOGIN` role `trustvault_audit_owner`.
+   - On non-superuser managed PostgreSQL providers such as **Neon Free** (`backend/src/db/security_roles_managed.sql`), true `SUPERUSER` is unavailable and PostgreSQL 16+ `CREATEROLE` automatically creates downward `ADMIN` entries in `pg_auth_members`. In that environment, the Neon DBA/database-owner role owns `append_audit_log()` rather than `trustvault_audit_owner`; `trustvault_app` preserves identical runtime least-privilege isolation (`SELECT`-only audit access, zero outward role memberships), while any compromise of the Neon DBA/dashboard credential directly threatens triggers and audit history.
    - True tamper-resistance against a rogue DBA requires external append-only anchors (off-host WORM log shipping, SIEM streaming, or external cryptographic timestamp anchoring) outside `trustvault_db`.
 
 ---

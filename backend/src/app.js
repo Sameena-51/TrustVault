@@ -110,8 +110,10 @@ export function createApp({
     app.use('/api/documents', documentsRouter);
   } else if (pool && sharedSessionService) {
     const storageService = createStorageService({
+      driver: config.storage.driver,
       privateDir: config.storage.privateDir,
       maxDocumentSizeBytes: config.storage.maxDocumentSizeBytes,
+      s3: config.storage.s3,
       logger,
     });
     const documentRepository = createDocumentRepository({

@@ -380,3 +380,102 @@ test('verifyConfig rejects path traversal, UNC/device/drive-relative paths, sour
     fs.rmSync(aliasParent, { recursive: true, force: true });
   }
 });
+
+test('verifyConfig validates STORAGE_DRIVER=local default and fail-closed S3 settings without leaking secrets', () => {
+  const localCfg = verifyConfig(createValidEnv());
+  assert.equal(localCfg.storage.driver, 'local');
+  assert.equal(localCfg.storage.s3, null);
+
+  assert.throws(
+    () => verifyConfig(createValidEnv({ STORAGE_DRIVER: 'gcs' })),
+    /Configuration error: "STORAGE_DRIVER"/
+  );
+
+  const s3Secret = 'b2-super-secret-application-key-sentinel';
+  const s3Cfg = verifyConfig(
+    createValidEnv({
+      NODE_ENV: 'production',
+      COOKIE_SAME_SITE: 'none',
+      COOKIE_SECURE: 'true',
+      STORAGE_DRIVER: 's3',
+      STORAGE_S3_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+      STORAGE_S3_REGION: 'us-west-004',
+      STORAGE_S3_BUCKET: 'trustvault-private-docs',
+      STORAGE_S3_ACCESS_KEY_ID: '004fixturekeyid',
+      STORAGE_S3_SECRET_ACCESS_KEY: s3Secret,
+      STORAGE_S3_KEY_PREFIX: 'prod/documents',
+      STORAGE_S3_FORCE_PATH_STYLE: 'true',
+    })
+  );
+
+  assert.equal(s3Cfg.storage.driver, 's3');
+  assert.equal(Object.isFrozen(s3Cfg.storage.s3), true);
+  assert.equal(s3Cfg.storage.s3.endpoint, 'https://s3.us-west-004.backblazeb2.com');
+  assert.equal(s3Cfg.storage.s3.region, 'us-west-004');
+  assert.equal(s3Cfg.storage.s3.bucket, 'trustvault-private-docs');
+  assert.equal(s3Cfg.storage.s3.keyPrefix, 'prod/documents');
+  assert.equal(s3Cfg.storage.s3.forcePathStyle, true);
+
+  // Empty prefix is normalized cleanly to empty string.
+  const emptyPrefixCfg = verifyConfig(
+    createValidEnv({
+      STORAGE_DRIVER: 's3',
+      STORAGE_S3_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+      STORAGE_S3_REGION: 'us-west-004',
+      STORAGE_S3_BUCKET: 'trustvault-private-docs',
+      STORAGE_S3_ACCESS_KEY_ID: '004fixturekeyid',
+      STORAGE_S3_SECRET_ACCESS_KEY: s3Secret,
+      STORAGE_S3_KEY_PREFIX: '',
+    })
+  );
+  assert.equal(emptyPrefixCfg.storage.s3.keyPrefix, '');
+
+  // Production must reject non-TLS HTTP S3 endpoints.
+  assert.throws(
+    () =>
+      verifyConfig(
+        createValidEnv({
+          NODE_ENV: 'production',
+          STORAGE_DRIVER: 's3',
+          STORAGE_S3_ENDPOINT: 'http://s3.us-west-004.backblazeb2.com',
+          STORAGE_S3_REGION: 'us-west-004',
+          STORAGE_S3_BUCKET: 'trustvault-private-docs',
+          STORAGE_S3_ACCESS_KEY_ID: '004fixturekeyid',
+          STORAGE_S3_SECRET_ACCESS_KEY: s3Secret,
+        })
+      ),
+    /"STORAGE_S3_ENDPOINT" must use https: in production/
+  );
+
+  // Reject traversal prefixes, credentialed endpoints, and missing S3 secrets without echoing secrets.
+  assert.throws(
+    () =>
+      verifyConfig(
+        createValidEnv({
+          STORAGE_DRIVER: 's3',
+          STORAGE_S3_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+          STORAGE_S3_REGION: 'us-west-004',
+          STORAGE_S3_BUCKET: 'trustvault-private-docs',
+          STORAGE_S3_ACCESS_KEY_ID: '004fixturekeyid',
+          STORAGE_S3_SECRET_ACCESS_KEY: s3Secret,
+          STORAGE_S3_KEY_PREFIX: '../escape',
+        })
+      ),
+    /"STORAGE_S3_KEY_PREFIX"/
+  );
+
+  assert.throws(
+    () =>
+      verifyConfig(
+        createValidEnv({
+          STORAGE_DRIVER: 's3',
+          STORAGE_S3_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+          STORAGE_S3_REGION: 'us-west-004',
+          STORAGE_S3_BUCKET: 'trustvault-private-docs',
+          STORAGE_S3_ACCESS_KEY_ID: '004fixturekeyid',
+          STORAGE_S3_SECRET_ACCESS_KEY: '   ',
+        })
+      ),
+    /"STORAGE_S3_SECRET_ACCESS_KEY"/
+  );
+});

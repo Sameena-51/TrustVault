@@ -76,10 +76,11 @@ TrustVault/
 │   ├── src/
 │   │   ├── config/          # Fail-closed env validation & security constants
 │   │   ├── db/
-│   │   │   ├── migrations/  # Ordered SQL migrations for trustvault_db (001–004)
-│   │   │   ├── rollbacks/   # Dev-only rollback scripts (004–001)
-│   │   │   ├── security_roles.sql
-│   │   │   └── pool.js      # PostgreSQL pool and transaction helpers
+│   │   │   ├── migrations/              # Ordered SQL migrations for trustvault_db (001–004)
+│   │   │   ├── rollbacks/               # Dev-only rollback scripts (004–001)
+│   │   │   ├── security_roles.sql       # Self-hosted PostgreSQL least-privilege & audit-owner hardening
+│   │   │   ├── security_roles_managed.sql # Managed non-superuser PostgreSQL (Neon Free) hardening
+│   │   │   └── pool.js                  # PostgreSQL pool and transaction helpers
 │   │   ├── middleware/      # requireAuth, csrfProtection, rateLimiter, security, errorHandler, requestLogger
 │   │   ├── repositories/    # Parameterized PostgreSQL repositories (auth, document, permission, audit)
 │   │   ├── routes/          # auth, documents, permissions, audit, health routes
