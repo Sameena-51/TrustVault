@@ -1,6 +1,11 @@
 import { extractFilenameFromDisposition } from '../utils/formatters.js';
 
-const DEFAULT_API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const CONFIGURED_API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const DEFAULT_API_BASE_URL =
+  CONFIGURED_API_BASE_URL ||
+  (typeof window !== 'undefined' && window.location?.hostname === 'trust-dgsh.vercel.app'
+    ? 'https://trustvault-3-z5a0.onrender.com'
+    : '');
 const DEFAULT_CSRF_HEADER_NAME = import.meta.env?.VITE_CSRF_HEADER_NAME || 'x-csrf-protection';
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -52,6 +57,10 @@ function defaultMapStatusMessage(status) {
       return 'Unsupported or unsafe file type.';
     case 429:
       return 'Too many requests. Please try again later.';
+    case 502:
+    case 503:
+    case 504:
+      return 'TrustVault backend is starting up or temporarily unavailable. Please wait a few seconds and try again.';
     default:
       return status >= 500
         ? 'A server error occurred while processing your request.'

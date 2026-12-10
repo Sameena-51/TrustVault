@@ -79,16 +79,25 @@ export function AuthProvider({ children, apiClient: injectedClient = null }) {
     async ({ email, password }) => {
       setSessionExpiredMessage('');
       const data = await apiClient.login({ email, password });
-      setUser(data.user);
-      // Restore full session metadata cleanly after cookie is set
+      // Verify the browser retained the HttpOnly session cookie cleanly before transitioning routes
       try {
         const me = await apiClient.getCurrentUser();
-        setUser(me?.user ?? data.user);
+        const verifiedUser = me?.user ?? data.user;
+        setUser(verifiedUser);
         setSession(me?.session ?? { id: null, expiresAt: data.expiresAt });
-      } catch {
+        return verifiedUser;
+      } catch (err) {
+        if (err?.status === 401) {
+          setUser(null);
+          setSession(null);
+          throw new Error(
+            'Sign-in succeeded, but your browser did not retain the session cookie. Allow cookies for this site or try a standard browser window.'
+          );
+        }
+        setUser(data.user);
         setSession({ id: null, expiresAt: data.expiresAt });
+        return data.user;
       }
-      return data.user;
     },
     [apiClient]
   );

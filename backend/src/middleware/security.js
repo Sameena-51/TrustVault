@@ -15,7 +15,11 @@ export function applySecurityMiddleware(app, config) {
     app.set('trust proxy', false);
   }
 
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    })
+  );
 
   const corsOptions = {
     origin(origin, callback) {

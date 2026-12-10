@@ -36,11 +36,15 @@ export async function startServer({
   const logger = loggerFactory({ level: config.logging.level });
   const pool = createPoolFn(config.db, { logger });
 
+  const healthCheckTimeoutMs = Math.max(
+    3000,
+    Math.min(config.db.connectionTimeoutMillis ?? 5000, 15000)
+  );
   const app = createAppFn({
     config,
     pool,
     logger,
-    checkHealth: () => checkHealthFn(pool, { timeoutMs: 3000, logger }),
+    checkHealth: () => checkHealthFn(pool, { timeoutMs: healthCheckTimeoutMs, logger }),
   });
 
   const server = await new Promise((resolve, reject) => {

@@ -93,6 +93,7 @@ test('Helmet headers are set and X-Powered-By is removed', async () => {
   assert.equal(res.headers['x-powered-by'], undefined);
   assert.equal(res.headers['x-content-type-options'], 'nosniff');
   assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
+  assert.equal(res.headers['cross-origin-resource-policy'], 'cross-origin');
   assert.ok(res.headers['referrer-policy']);
 });
 
@@ -127,6 +128,25 @@ test('CORS allows configured FRONTEND_ORIGIN, supports preflight, permits no-Ori
   assert.equal(deniedRes.status, 403);
   assert.equal(deniedRes.headers['access-control-allow-origin'], undefined);
   assert.equal(deniedRes.body.error.code, 'CORS_ORIGIN_DENIED');
+
+  // Verify HTTPS deployment origin preserves CORS allow-origin/credentials even on 503 degraded health
+  const prodApp = createApp({
+    config: createTestConfig({
+      FRONTEND_ORIGIN: 'https://trust-dgsh.vercel.app',
+      COOKIE_SAME_SITE: 'none',
+      COOKIE_SECURE: 'true',
+      TRUST_PROXY: '1',
+    }),
+    checkHealth: async () => ({ healthy: false }),
+    logger: createLogger({ level: 'error', stream: createCaptureStream() }),
+  });
+  const degradedCorsRes = await request(prodApp)
+    .get('/api/health')
+    .set('Origin', 'https://trust-dgsh.vercel.app');
+  assert.equal(degradedCorsRes.status, 503);
+  assert.equal(degradedCorsRes.headers['access-control-allow-origin'], 'https://trust-dgsh.vercel.app');
+  assert.equal(degradedCorsRes.headers['access-control-allow-credentials'], 'true');
+  assert.equal(degradedCorsRes.headers['cross-origin-resource-policy'], 'cross-origin');
 });
 
 test('Request ID middleware preserves safe IDs, replaces unsafe IDs, and redacts query strings and headers from logs', async () => {

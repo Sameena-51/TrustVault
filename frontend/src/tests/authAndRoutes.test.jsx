@@ -150,4 +150,25 @@ describe('Authentication, routing, and session lifecycle', () => {
     expect(screen.getByText('2')).toBeInTheDocument();
     expect(screen.getByText('7')).toBeInTheDocument();
   });
+
+  it('surfaces an explicit session-cookie error if /api/auth/me returns 401 immediately after login', async () => {
+    const user = userEvent.setup();
+    const alice = { id: 'user-alice', email: 'alice@example.com', fullName: 'Alice Owner', role: 'user' };
+
+    const client = createMockApiClient({
+      getCurrentUser: vi.fn().mockRejectedValue(new ApiError('Missing session', { status: 401 })),
+      login: vi.fn().mockResolvedValueOnce({ user: alice, expiresAt: '2026-12-10T10:00:00.000Z' }),
+    });
+
+    renderApp({ initialEntries: ['/login'], apiClient: client });
+    await screen.findByRole('heading', { name: /Sign in to your vault/i });
+
+    await user.type(screen.getByLabelText(/Email address/i), 'alice@example.com');
+    await user.type(screen.getByLabelText(/^Password$/i, { selector: 'input' }), 'ValidPassword!234');
+    await user.click(screen.getByRole('button', { name: /^Sign in$/i }));
+
+    expect(
+      await screen.findByText(/your browser did not retain the session cookie/i)
+    ).toBeInTheDocument();
+  });
 });
