@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, createApiClient, formatFriendlyApiError } from '../services/apiClient.js';
+import {
+  ApiError,
+  createApiClient,
+  formatFriendlyApiError,
+  resolveDefaultApiBaseUrl,
+} from '../services/apiClient.js';
 import { extractFilenameFromDisposition } from '../utils/formatters.js';
 
 function createJsonResponse(body, { status = 200, headers = {} } = {}) {
@@ -206,5 +211,28 @@ describe('apiClient security and HTTP contract', () => {
       'evil__.._doc.pdf'
     );
     expect(extractFilenameFromDisposition('attachment; filename=".."', 'fallback')).toBe('fallback');
+  });
+
+  it('defaults trust-dgsh.vercel.app to same-origin /api proxy even when VITE_API_BASE_URL is configured', () => {
+    expect(
+      resolveDefaultApiBaseUrl({
+        configuredApiBaseUrl: 'https://trustvault-3-z5a0.onrender.com/',
+        hostname: 'trust-dgsh.vercel.app',
+      })
+    ).toBe('');
+
+    expect(
+      resolveDefaultApiBaseUrl({
+        configuredApiBaseUrl: 'http://127.0.0.1:4000/',
+        hostname: 'localhost',
+      })
+    ).toBe('http://127.0.0.1:4000');
+
+    expect(
+      resolveDefaultApiBaseUrl({
+        configuredApiBaseUrl: '',
+        hostname: 'localhost',
+      })
+    ).toBe('');
   });
 });

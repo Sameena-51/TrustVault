@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { createApiClient, formatFriendlyApiError } from '../services/apiClient.js';
+import { ApiError, createApiClient, formatFriendlyApiError } from '../services/apiClient.js';
 
 const AuthContext = createContext(null);
 
@@ -90,8 +90,9 @@ export function AuthProvider({ children, apiClient: injectedClient = null }) {
         if (err?.status === 401) {
           setUser(null);
           setSession(null);
-          throw new Error(
-            'Sign-in succeeded, but your browser did not retain the session cookie. Allow cookies for this site or try a standard browser window.'
+          throw new ApiError(
+            'Sign-in succeeded, but your browser did not retain the session cookie. Allow cookies for this site or try a standard browser window.',
+            { status: 401, code: 'COOKIE_NOT_RETAINED' }
           );
         }
         setUser(data.user);

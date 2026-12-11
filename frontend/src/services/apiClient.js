@@ -1,11 +1,20 @@
 import { extractFilenameFromDisposition } from '../utils/formatters.js';
 
 const CONFIGURED_API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
-const DEFAULT_API_BASE_URL =
-  CONFIGURED_API_BASE_URL ||
-  (typeof window !== 'undefined' && window.location?.hostname === 'trust-dgsh.vercel.app'
-    ? 'https://trustvault-3-z5a0.onrender.com'
-    : '');
+const VERCEL_PRODUCTION_HOSTNAME = 'trust-dgsh.vercel.app';
+
+export function resolveDefaultApiBaseUrl({
+  configuredApiBaseUrl = CONFIGURED_API_BASE_URL,
+  hostname = typeof window !== 'undefined' ? window.location?.hostname : '',
+} = {}) {
+  if (hostname === VERCEL_PRODUCTION_HOSTNAME) {
+    // Route /api/* same-origin via Vercel rewrites so session cookies remain first-party (SameSite=Lax).
+    return '';
+  }
+  return (configuredApiBaseUrl || '').replace(/\/+$/, '');
+}
+
+const DEFAULT_API_BASE_URL = resolveDefaultApiBaseUrl();
 const DEFAULT_CSRF_HEADER_NAME = import.meta.env?.VITE_CSRF_HEADER_NAME || 'x-csrf-protection';
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 

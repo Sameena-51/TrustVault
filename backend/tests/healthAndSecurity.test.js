@@ -1,9 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { verifyConfig } from '../src/config/env.js';
+import { normalizeEmail } from '../src/repositories/auth.repository.js';
+import { createAuthRouter } from '../src/routes/auth.routes.js';
+import { createDocumentsRouter } from '../src/routes/documents.routes.js';
+import { createPasswordService } from '../src/services/password.service.js';
+import { createSessionService } from '../src/services/session.service.js';
+import { createStorageService } from '../src/services/storage.service.js';
 import { startServer } from '../src/server.js';
+import { AppError } from '../src/utils/appError.js';
 import { createLogger } from '../src/utils/logger.js';
 
 function createTestConfig(overrides = {}) {
@@ -341,4 +353,335 @@ test('startServer signal listener sets exitCode=1 if shutdown fails', async () =
   signalListeners.get('SIGINT')();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(fakeProcess.exitCode, 1);
+});
+
+test('Same-origin reverse proxy forwards Origin, CSRF, cookies, Set-Cookie, multipart uploads, binary downloads, and JSON errors cleanly', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'tv-proxy-test-'));
+  const privateDir = path.join(tempRoot, 'private');
+  await fs.mkdir(privateDir, { recursive: true });
+
+  const config = createTestConfig({
+    FRONTEND_ORIGIN: 'https://trust-dgsh.vercel.app',
+    COOKIE_SAME_SITE: 'lax',
+    COOKIE_SECURE: 'true',
+    COOKIE_PATH: '/',
+    BCRYPT_COST: '12',
+    PRIVATE_STORAGE_DIR: privateDir,
+  });
+
+  const passwordService = createPasswordService({ bcryptCost: 12 });
+  const alicePasswordHash = await passwordService.hashPassword('ValidProxyPassword!234');
+  const usersByEmail = new Map([
+    [
+      'alice@example.com',
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        email: 'alice@example.com',
+        full_name: 'Alice Owner',
+        password_hash: alicePasswordHash,
+        role: 'user',
+        is_active: true,
+        created_at: new Date('2026-12-10T00:00:00.000Z'),
+      },
+    ],
+  ]);
+  const usersById = new Map([[ '11111111-1111-4111-8111-111111111111', usersByEmail.get('alice@example.com') ]]);
+  const sessionsByHash = new Map();
+  const docsById = new Map();
+
+  const authRepository = {
+    async findUserByEmail(email) {
+      return usersByEmail.get(normalizeEmail(email)) ?? null;
+    },
+    async createSession({ sessionTokenHash, userId, expiresAt, createdAt }) {
+      const sess = {
+        id: '22222222-2222-4222-8222-222222222222',
+        session_token_hash: sessionTokenHash,
+        user_id: userId,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_at: createdAt,
+      };
+      sessionsByHash.set(sessionTokenHash, sess);
+      return sess;
+    },
+    async findActiveSessionByTokenHash(tokenHash, { now }) {
+      const sess = sessionsByHash.get(tokenHash);
+      if (!sess || sess.revoked_at !== null || sess.expires_at <= now) {
+        return null;
+      }
+      const user = usersById.get(sess.user_id);
+      return {
+        session_id: sess.id,
+        user_id: user.id,
+        expires_at: sess.expires_at,
+        revoked_at: sess.revoked_at,
+        id: user.id,
+        email: user.email,
+        full_name: user.full_name,
+        role: user.role,
+        is_active: user.is_active,
+        user_created_at: user.created_at,
+      };
+    },
+    async revokeSessionByTokenHash(tokenHash, { revokedAt }) {
+      const sess = sessionsByHash.get(tokenHash);
+      if (!sess || sess.revoked_at !== null) {
+        return null;
+      }
+      sess.revoked_at = revokedAt;
+      return { id: sess.id, user_id: sess.user_id, revoked_at: sess.revoked_at };
+    },
+  };
+
+  const sessionService = createSessionService({
+    authRepository,
+    sessionTtlMs: config.auth.sessionTtlMs,
+  });
+  const storageService = createStorageService({
+    driver: 'local',
+    privateDir,
+    maxDocumentSizeBytes: config.storage.maxDocumentSizeBytes,
+  });
+
+  const documentService = {
+    async uploadDocument({ actor, metadata, file }) {
+      const buf = await fs.readFile(file.stagedFilePath);
+      await fs.rm(file.stagedFilePath, { force: true });
+      const docId = '33333333-3333-4333-8333-333333333333';
+      const record = {
+        id: docId,
+        ownerId: actor.id,
+        title: metadata?.title || file.originalFilename,
+        originalFilename: file.originalFilename,
+        mimeType: file.declaredMimeType,
+        sizeBytes: buf.length,
+        content: buf,
+      };
+      docsById.set(docId, record);
+      return {
+        document: {
+          id: record.id,
+          title: record.title,
+          originalFilename: record.originalFilename,
+          mimeType: record.mimeType,
+          sizeBytes: record.sizeBytes,
+        },
+      };
+    },
+  };
+
+  const documentContentService = {
+    async openAuthorizedDocumentContent({ actor, documentId }) {
+      const doc = docsById.get(documentId);
+      if (!doc || doc.ownerId !== actor.id) {
+        throw new AppError('Access denied.', { statusCode: 403, code: 'ACCESS_DENIED' });
+      }
+      return {
+        stream: Readable.from([doc.content]),
+        headers: {
+          'Content-Type': doc.mimeType,
+          'Content-Length': String(doc.content.length),
+          'Content-Disposition': `attachment; filename="${doc.originalFilename}"`,
+          'Cache-Control': 'no-store',
+        },
+      };
+    },
+  };
+
+  const fakePool = {
+    async connect() {
+      return {
+        async query() {
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+
+  const app = createApp({
+    config,
+    authRouter: createAuthRouter({
+      config,
+      authRepository,
+      passwordService,
+      sessionService,
+      pool: fakePool,
+    }),
+    documentsRouter: createDocumentsRouter({
+      config,
+      sessionService,
+      documentService,
+      documentContentService,
+      storageService,
+    }),
+    checkHealth: async () => ({ healthy: true }),
+    logger: createLogger({ level: 'error', stream: createCaptureStream() }),
+  });
+
+  const backendServer = await new Promise((resolve) => {
+    const srv = http.createServer(app);
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const backendPort = backendServer.address().port;
+
+  // Ephemeral reverse proxy simulating Vercel /api/:path* rewrite forwarding headers, body, and Set-Cookie
+  const proxyServer = await new Promise((resolve) => {
+    const srv = http.createServer((clientReq, clientRes) => {
+      if (!clientReq.url?.startsWith('/api/')) {
+        clientRes.statusCode = 404;
+        clientRes.end('SPA fallback not under test');
+        return;
+      }
+      const forwardHeaders = { ...clientReq.headers, host: `127.0.0.1:${backendPort}` };
+      const upstreamReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: backendPort,
+          path: clientReq.url,
+          method: clientReq.method,
+          headers: forwardHeaders,
+        },
+        (upstreamRes) => {
+          clientRes.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+          upstreamRes.pipe(clientRes);
+        }
+      );
+      clientReq.pipe(upstreamReq);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const proxyBaseUrl = `http://127.0.0.1:${proxyServer.address().port}`;
+  const vercelOrigin = 'https://trust-dgsh.vercel.app';
+
+  try {
+    // 1. Login via proxy forwards Origin & CSRF header and returns SameSite=Lax; Secure; HttpOnly host-only Set-Cookie
+    const loginRes = await fetch(`${proxyBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        Origin: vercelOrigin,
+        'Content-Type': 'application/json',
+        'x-csrf-protection': '1',
+      },
+      body: JSON.stringify({
+        email: 'alice@example.com',
+        password: 'ValidProxyPassword!234',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookies = loginRes.headers.getSetCookie?.() ?? [];
+    assert.equal(setCookies.length, 1);
+    const cookieHeader = setCookies[0];
+    assert.match(cookieHeader, /^tv_sid=[a-f0-9]{64};/i);
+    assert.match(cookieHeader, /\bHttpOnly\b/i);
+    assert.match(cookieHeader, /\bSecure\b/i);
+    assert.match(cookieHeader, /\bSameSite=Lax\b/i);
+    assert.match(cookieHeader, /\bPath=\//i);
+    assert.equal(/\bDomain=/i.test(cookieHeader), false);
+
+    const cookiePair = cookieHeader.split(';')[0];
+
+    // 2. Authenticated /api/auth/me through proxy with forwarded Cookie succeeds
+    const meOkRes = await fetch(`${proxyBaseUrl}/api/auth/me`, {
+      method: 'GET',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+      },
+    });
+    assert.equal(meOkRes.status, 200);
+    const meJson = await meOkRes.json();
+    assert.equal(meJson.user.email, 'alice@example.com');
+
+    // 3. Unauthenticated /api/auth/me through proxy returns clean JSON 401 AUTH_REQUIRED
+    const meMissingRes = await fetch(`${proxyBaseUrl}/api/auth/me`, {
+      method: 'GET',
+      headers: { Origin: vercelOrigin },
+    });
+    assert.equal(meMissingRes.status, 401);
+    const meErrJson = await meMissingRes.json();
+    assert.equal(meErrJson.error.code, 'AUTH_REQUIRED');
+
+    // 4. Mutation without CSRF header through proxy returns 403 CSRF_VALIDATION_FAILED
+    const noCsrfForm = new FormData();
+    noCsrfForm.append('title', 'No CSRF');
+    noCsrfForm.append('file', new Blob(['hello'], { type: 'text/plain' }), 'hello.txt');
+    const noCsrfRes = await fetch(`${proxyBaseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+      },
+      body: noCsrfForm,
+    });
+    assert.equal(noCsrfRes.status, 403);
+    assert.equal((await noCsrfRes.json()).error.code, 'CSRF_VALIDATION_FAILED');
+
+    // 5. Wrong Origin through proxy returns 403 CORS_ORIGIN_DENIED
+    const badOriginRes = await fetch(`${proxyBaseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        Cookie: cookiePair,
+        'x-csrf-protection': '1',
+      },
+      body: new FormData(),
+    });
+    assert.equal(badOriginRes.status, 403);
+    assert.equal((await badOriginRes.json()).error.code, 'CORS_ORIGIN_DENIED');
+
+    // 6. Multipart upload through proxy with Origin + x-csrf-protection + Cookie succeeds
+    const uploadForm = new FormData();
+    uploadForm.append('title', 'Proxy Note');
+    uploadForm.append('file', new Blob(['TrustVault same-origin proxy body'], { type: 'text/plain' }), 'note.txt');
+    const uploadRes = await fetch(`${proxyBaseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+        'x-csrf-protection': '1',
+      },
+      body: uploadForm,
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploaded = await uploadRes.json();
+    assert.equal(uploaded.document.id, '33333333-3333-4333-8333-333333333333');
+
+    // 7. Binary download through proxy preserves Content-Disposition and exact file bytes
+    const downloadRes = await fetch(`${proxyBaseUrl}/api/documents/${uploaded.document.id}/download`, {
+      method: 'GET',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+      },
+    });
+    assert.equal(downloadRes.status, 200);
+    assert.equal(downloadRes.headers.get('content-disposition'), 'attachment; filename="note.txt"');
+    assert.equal(await downloadRes.text(), 'TrustVault same-origin proxy body');
+
+    // 8. Logout through proxy revokes session and subsequent /api/auth/me returns 401
+    const logoutRes = await fetch(`${proxyBaseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+        'x-csrf-protection': '1',
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const meAfterLogoutRes = await fetch(`${proxyBaseUrl}/api/auth/me`, {
+      method: 'GET',
+      headers: {
+        Origin: vercelOrigin,
+        Cookie: cookiePair,
+      },
+    });
+    assert.equal(meAfterLogoutRes.status, 401);
+  } finally {
+    await new Promise((resolve) => proxyServer.close(resolve));
+    await new Promise((resolve) => backendServer.close(resolve));
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
 });
