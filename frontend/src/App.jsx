@@ -38,7 +38,7 @@ function RequireSessionRoute() {
     return (
       <div className="tv-auth-shell">
         <div className="tv-auth-card">
-          <LoadingState message="Restoring secure session..." />
+          <LoadingState message="Verifying active session..." />
         </div>
       </div>
     );

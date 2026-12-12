@@ -1,8 +1,7 @@
 # TrustVault — System Architecture
 
 **Project:** TrustVault — Secure Document Sharing System
-**Project:** TrustVault — Secure Document Sharing System
-**Status:** Architecture implemented across Phases 1–9 (Backend + Database + React Frontend; cloud deployment deferred to Phase 10)
+**Status:** Architecture implemented across Phases 1–10 (Backend + PostgreSQL + React Frontend + `$0` Vercel/Render/Neon/B2 adapters; auth, same-origin session cookies, and audit-chain integrity verification verified live; final document/permission DB grants pending execution on Neon `trustvault_db`)
 
 > **Design Note:** Every requirement in this architecture enforces server-side fail-closed authorization, private-by-default document storage, immutable permission history, and transactional append-only SHA-256 audit logging in PostgreSQL (`trustvault_db`).
 
@@ -152,7 +151,7 @@ All primary keys use `UUID` (`gen_random_uuid()` via `pgcrypto` or application-s
 
 - **Explicit Limits of Database-Level Tamper Protection:**
   - **Privileged DB/Host Compromise:** If an attacker obtains PostgreSQL superuser credentials (`postgres`) or root OS access to the database server, they can disable triggers, truncate/rewrite `audit_logs`, and recompute a valid-looking `audit_chain_state` and hash chain from scratch.
-  - **Mitigation & Residual Risk:** Application-level DB roles must follow least privilege (no superuser, no `TRIGGER`/`ALTER` rights, `INSERT`/`SELECT`-only on `audit_logs`). True resistance against a compromised DB administrator requires external trust anchors (e.g., periodic off-host WORM log shipping, external cryptographic anchoring, or an HSM/KMS-backed keyed HMAC stored outside the database). This boundary will be explicitly documented in `THREATS.md` and final security documentation.
+  - **Mitigation & Residual Risk:** Application-level DB roles follow least privilege (no superuser, no `TRIGGER`/`ALTER` rights, `SELECT`-only direct table privileges on `audit_logs` and `audit_chain_state`, with writes exclusively through `SECURITY DEFINER public.append_audit_log()`). True resistance against a compromised DB administrator requires external trust anchors (e.g., periodic off-host WORM log shipping, external cryptographic anchoring, or an HSM/KMS-backed keyed HMAC stored outside the database). This boundary is explicitly documented in `THREATS.md`.
 
 ---
 

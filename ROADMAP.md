@@ -109,10 +109,10 @@ Every phase (1–10) follows a strict 9-step engineering loop:
   - Credentialed API client, CSRF/error handling, responsive desktop/mobile layout, accessible controls, permission-aware UI states (never relied upon as security boundary).
 - **Exit Gate:** Frontend tests and production build pass; real Chromium + Express + PostgreSQL 19 E2E workflows and live G1–G5 checks pass cleanly.
 
-### Phase 10 — Public Documentation, Deployment Hardening & Release Readiness *(Pending)*
+### Phase 10 — Public Documentation, Deployment Hardening & Release Readiness *(In Progress)*
 - **Objective:** Finalize public documentation, parameterize cloud deployment configuration where required, verify production hosting readiness, and perform final release checks.
 - **Requirements Covered:** Verification of Requirements 1–12 and Mandatory Security Guarantees G1–G5 in deployment environments.
 - **Deliverables:**
-  - Finalized `README.md`, `ARCHITECTURE.md`, `DATABASE.md`, `THREATS.md`, `.gitignore`, and `.env.example` templates (no secrets).
-  - Production deployment readiness and clean public release checklist.
-- **Exit Gate:** All automated unit, integration, and security checks pass cleanly prior to deployment.
+  - Finalized `README.md`, `ARCHITECTURE.md`, `DATABASE.md`, `THREATS.md`, `.gitignore`, `.env.example`, `vercel.json`, `frontend/vercel.json`, `security_roles_managed.sql`, and private Backblaze B2 S3 storage driver.
+  - Same-origin `/api/:path*` proxy (`SameSite=Lax`) preserving first-party cookies across standard and Incognito browsers.
+- **Exit Gate:** All offline backend (`116/116`), backend syntax (`52/52`), frontend Vitest (`20/20`), and Vite build checks pass cleanly; live production auth/cookie/health/audit-verify checks pass on `https://trust-dgsh.vercel.app/`, while live document upload/listing/sharing/audit-log queries await final `trustvault_app` least-privilege `GRANT` execution (`public.documents`, `public.document_permissions`) on Neon `trustvault_db`.

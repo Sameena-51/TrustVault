@@ -54,7 +54,6 @@ test-results/
 playwright-report/
 backend/tests/live/phase8LivePg19.live.js
 backend/tests/live/phase9Integration.live.js
-PROMPTS.md
 
 # PostgreSQL dumps & local database artifacts
 *.dump

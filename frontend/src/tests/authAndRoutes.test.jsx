@@ -171,4 +171,24 @@ describe('Authentication, routing, and session lifecycle', () => {
       await screen.findByText(/your browser did not retain the session cookie/i)
     ).toBeInTheDocument();
   });
+
+  it('displays neutral "Verifying active session..." loading message on / before redirecting to /login', async () => {
+    let rejectMe;
+    const client = createMockApiClient({
+      getCurrentUser: vi.fn().mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            rejectMe = reject;
+          })
+      ),
+    });
+
+    renderApp({ initialEntries: ['/'], apiClient: client });
+
+    expect(await screen.findByText(/Verifying active session\.\.\./i)).toBeInTheDocument();
+    expect(screen.queryByText(/Restoring secure session/i)).not.toBeInTheDocument();
+
+    rejectMe(new ApiError('Unauthorized', { status: 401 }));
+    expect(await screen.findByRole('heading', { name: /Sign in to your vault/i })).toBeInTheDocument();
+  });
 });

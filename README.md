@@ -69,6 +69,7 @@ For full design details, schema rationale, and threat analysis, see [ARCHITECTUR
 ```text
 TrustVault/
 ├── .gitignore
+├── vercel.json                   # Root-level Vercel /api/:path* proxy + SPA fallback
 ├── README.md
 ├── ARCHITECTURE.md
 ├── DATABASE.md
@@ -99,7 +100,7 @@ TrustVault/
 └── frontend/
     ├── .env.example
     ├── index.html
-    ├── vercel.json               # SPA client-routing fallback rewrite for Vercel hosting
+    ├── vercel.json               # Vercel /api/:path* proxy + SPA client-routing fallback rewrite
     ├── package.json
     ├── package-lock.json
     ├── vite.config.js            # Dev server (localhost:5173) & /api proxy to 127.0.0.1:4000
@@ -132,7 +133,7 @@ cp frontend/.env.example frontend/.env
 - `FRONTEND_ORIGIN=http://localhost:5173` (exact non-wildcard origin for CORS and CSRF validation)
 - `PGHOST=127.0.0.1`, `PGPORT=5432`, `PGDATABASE=trustvault_db`, `PGUSER=trustvault_app`
 - `PGPASSWORD=...` (strong local password matching the provisioned `trustvault_app` PostgreSQL role)
-- `COOKIE_SECURE=false` for local `http://localhost:5173` development (`COOKIE_SECURE=true` is mandatory when `NODE_ENV=production`; use `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, and `TRUST_PROXY=1` for cross-origin HTTPS deployments such as Vercel + Render)
+- `COOKIE_SECURE=false` for local `http://localhost:5173` development (`COOKIE_SECURE=true` is mandatory when `NODE_ENV=production`). For Vercel + Render `$0` deployment using the same-origin `/api/*` rewrite in `vercel.json` / `frontend/vercel.json`, keep `COOKIE_SAME_SITE=lax` and `COOKIE_SECURE=true` so session cookies remain first-party (`SameSite=Lax`, `HttpOnly`, `Secure`) in both standard and Incognito browsers. (Direct cross-origin browser requests without a same-origin proxy would require `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, and `TRUST_PROXY=1`, which remains subject to third-party cookie blocking in Incognito/Safari.)
 - `STORAGE_DRIVER=local` by default (`PRIVATE_STORAGE_DIR=storage/private`, strictly outside `frontend/`, `public/`, `dist/`, `src/`, and `tests/`). For ephemeral containers such as Render Free, set `STORAGE_DRIVER=s3` with `STORAGE_S3_ENDPOINT`, `STORAGE_S3_REGION`, `STORAGE_S3_BUCKET`, `STORAGE_S3_ACCESS_KEY_ID`, `STORAGE_S3_SECRET_ACCESS_KEY`, optional `STORAGE_S3_KEY_PREFIX`, and `STORAGE_S3_FORCE_PATH_STYLE=true` targeting a strictly **private** Backblaze B2 S3-compatible bucket.
 
 ### Key Frontend Variables (`frontend/.env.example`)
@@ -220,11 +221,11 @@ cp frontend/.env.example frontend/.env
 
 | Guarantee | Verification Basis |
 | :--- | :--- |
-| **G1 — No unauthorized access** | Offline backend tests (`113/113`) + isolated PostgreSQL 19 E2E browser & HTTP verification: unauthenticated callers receive `401 AUTH_REQUIRED`; non-owners without active permissions receive `403 FORBIDDEN`; private files never have static URLs. |
-| **G2 — Immediate revocation** | Verified in live PostgreSQL 19 + Chromium workflows: revoking active access (`DELETE /api/documents/:id/permissions/:userId`) immediately blocks subsequent `/view`, `/download`, and `/shared` access with `403 FORBIDDEN`. |
-| **G3 — Independent View & Download rights** | Verified server-side: `View only` grants allow `/view` (`200`) and deny `/download` (`403`); `Download only` grants allow `/download` (`200`) and deny `/view` (`403`). |
-| **G4 — Owner-only management** | Verified server-side: recipients receive `403 FORBIDDEN` on share, permission update, revoke, delete, and owner-detail/audit document queries; owners retain lifecycle management. |
-| **G5 — Tamper-evident append-only audit trail** | Verified against PostgreSQL 19: all audited actions append once via `public.append_audit_log()`, `trustvault_app` is blocked from direct `INSERT`/`UPDATE`/`DELETE` (`42501`), triggers preserve chain integrity across deletions, and `public.verify_audit_chain()` validates contiguous SHA-256 sequences. |
+| **G1 — No unauthorized access** | Offline backend tests (`116/116`) + isolated disposable PostgreSQL 19 E2E browser & HTTP verification (production cloud auth verified live; document endpoints await final Neon `public.documents` / `public.document_permissions` grants): unauthenticated callers receive `401 AUTH_REQUIRED`; non-owners without active permissions receive `403 FORBIDDEN`; private files never have static URLs. |
+| **G2 — Immediate revocation** | Verified in offline suites + isolated disposable PostgreSQL 19 + Chromium workflows (production cloud document/sharing flows await final Neon table grants): revoking active access (`DELETE /api/documents/:id/permissions/:userId`) immediately blocks subsequent `/view`, `/download`, and `/shared` access with `403 FORBIDDEN`. |
+| **G3 — Independent View & Download rights** | Verified server-side (offline + isolated disposable PG19): `View only` grants allow `/view` (`200`) and deny `/download` (`403`); `Download only` grants allow `/download` (`200`) and deny `/view` (`403`). |
+| **G4 — Owner-only management** | Verified server-side (offline + isolated disposable PG19): recipients receive `403 FORBIDDEN` on share, permission update, revoke, delete, and owner-detail/audit document queries; owners retain lifecycle management. |
+| **G5 — Tamper-evident append-only audit trail** | Verified in offline suites + isolated disposable PostgreSQL 19 + live production `POST/GET` registration/login/logout audit appending and `GET /api/audit-logs/verify` (`200 OK`, `valid: true` on Neon `trustvault_db`): all audited actions append once via `public.append_audit_log()`, `trustvault_app` is blocked from direct `INSERT`/`UPDATE`/`DELETE` (`42501`), triggers preserve chain integrity across deletions, and `public.verify_audit_chain()` validates contiguous SHA-256 sequences. |
 
 ---
 
@@ -234,7 +235,7 @@ cp frontend/.env.example frontend/.env
 2. **Ephemeral Containers vs Private Object Storage (`STORAGE_DRIVER=s3`):** Default `STORAGE_DRIVER=local` stores files on local disk (`PRIVATE_STORAGE_DIR`), which is ephemeral on free PaaS hosts such as Render Free. Enable `STORAGE_DRIVER=s3` with a **strictly private** Backblaze B2 bucket (and backend-only Express streaming) so files persist cleanly without exposing public or presigned storage URLs. Local `_staging` remains transient during multipart uploads and is cleaned on completion/failure.
 3. **In-Memory Rate Limiters & Cleanup Queue:** Auth/upload/audit rate limiters and storage `pendingCleanupRecords` are process-local in memory; multi-instance deployments or container restarts reset in-memory counters/queues and require external orphan reconciliation.
 4. **DBA/Root Trust Boundary & External Audit Shipping:** Database-level triggers protect against application-role tampering (`trustvault_app`), not a compromised PostgreSQL superuser, managed-DB DBA credential, or host root account; production compliance requires off-host WORM/SIEM audit shipping.
-5. **Cross-Origin Deployments & CORS Exposed Headers:** `backend/src/middleware/security.js` preserves strict exact-origin CORS matching (`FRONTEND_ORIGIN`) and exposes `Content-Disposition` and `Retry-After` (`exposedHeaders`) for cross-origin frontend downloads and `429` feedback; cross-origin deployments also require `VITE_API_BASE_URL`, `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, HTTPS, and `TRUST_PROXY=1`.
+5. **Vercel Same-Origin Proxy & CORS Headers:** `backend/src/middleware/security.js` enforces exact-origin CORS matching (`FRONTEND_ORIGIN`), `Cross-Origin-Resource-Policy: cross-origin`, and exposes `Content-Disposition` and `Retry-After`. Both [vercel.json](./vercel.json) and [frontend/vercel.json](./frontend/vercel.json) proxy `/api/:path*` to Render so `https://trust-dgsh.vercel.app` transmits session cookies first-party (`SameSite=Lax`, `HttpOnly`, `Secure`). Direct cross-origin browser calls without proxy rewrites would instead require `COOKIE_SAME_SITE=none` and third-party cookies enabled in the browser.
 6. **Free-Tier Quotas & Cold Starts ($0 Architecture):** Vercel Hobby (personal non-commercial terms), Render Free (15-minute idle spin-down with `~30–60s` cold starts), Neon Free (`0.5 GB` storage, scale-to-zero idle wake), and Backblaze B2 Free (`10 GB` storage, free egress capped at `3x` average monthly stored volume) carry free-tier capacity/dormancy limits unsuitable for high-throughput commercial workloads.
 7. **Structured Application Logs for HTTP 403:** Access-denied HTTP `403` events are emitted via the structured backend logger (`ACCESS_DENIED`) rather than written into the transactional database audit chain.
-8. **Deployment Status:** Application code and `$0` deployment adapters/configuration are verified locally and via offline unit/contract tests; live cloud deployment to Vercel/Render/Neon/Backblaze B2 remains pending separate authorization.
+8. **Deployment & Verification Status:** Offline backend (`116/116` tests, including `10/10` reverse-proxy integration tests, `52/52` backend syntax checks) and frontend (`20/20` Vitest tests, Vite production build) pass locally. On live production (`https://trust-dgsh.vercel.app` + Render + Neon `trustvault_db`), SPA routes (`/login` `200`), same-origin `/api/health` (`200`), signup/login/session restoration/logout with HttpOnly `SameSite=Lax` cookies, and `GET /api/audit-logs/verify` (`valid: true`) are verified working. Document upload/listing/sharing and audit-log listing await applying the remaining `security_roles_managed.sql` least-privilege `GRANT` statements on `public.documents` and `public.document_permissions` for `trustvault_app` on Neon `trustvault_db`.
